@@ -1,10 +1,11 @@
 cmake_minimum_required(VERSION 3.20)
-project(Frames VERSION 1.0.0 LANGUAGES CXX)
+project(Frames VERSION 1.5.0 LANGUAGES CXX RC)
 
 add_executable(Frames WIN32
     src/main.cpp
     src/media.cpp
     src/media.h
+    src/frames.rc
 )
 
 target_compile_features(Frames PRIVATE cxx_std_17)

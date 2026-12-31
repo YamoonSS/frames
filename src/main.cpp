@@ -39,13 +39,16 @@ namespace {
 constexpr UINT WM_APP_PROGRESS = WM_APP + 1;
 constexpr UINT WM_APP_DONE = WM_APP + 2;
 constexpr int kWidths[4] = {200, 280, 360, 480};
+constexpr int kQualities[4] = {80, 90, 95, 100};
 constexpr int kColsCount = 6;
+constexpr const wchar_t* kVersion = L"1.5";
 
 enum class Hit : int {
     None = -1,
     Open, Extract, Cancel, SaveSheet, ExportZip,
-    FramesPrev, FramesNext, ColsPrev, ColsNext, WidthPrev, WidthNext, FormatPrev, FormatNext,
-    ToggleNumbers, ToggleTime, ToggleLight,
+    FramesPrev, FramesNext, ColsPrev, ColsNext, WidthPrev, WidthNext, FormatPrev, FormatNext, QualityPrev, QualityNext,
+    ToggleNumbers, ToggleTime, ToggleLight, ToggleFill, ToggleHeader,
+    RangeStart, RangeEnd,
     Count
 };
 
@@ -69,9 +72,15 @@ struct App {
     int colsIndex = 0;
     int widthIndex = 2;
     int formatIndex = 0;
+    int qualityIndex = 1;
     bool showNumbers = true;
     bool showTime = true;
     bool light = false;
+    bool fill = false;
+    bool showHeader = true;
+    double rangeStart = 0.0;
+    double rangeEnd = 0.0;
+    Hit dragHandle = Hit::None;
 
     std::vector<Frame> frames;
     Bitmap* sheet = nullptr;
@@ -95,10 +104,12 @@ struct App {
     Hit hover = Hit::None;
     Hit pressed = Hit::None;
     bool tracking = false;
+    bool dirty = false;
 
     std::array<Control, (int)Hit::Count> ctrl;
 
     RectF panelL, panelR, logoRect, fileRect, progressRect, statusRect, stageRect, hintRect, previewTitleRect;
+    RectF trimBlock, trimLabelRect, trimTrack, trimHit;
 
     Control& C(Hit h) { return ctrl[(int)h]; }
 };
@@ -226,6 +237,79 @@ bool SaveFileDialog(HWND hwnd, const std::wstring& title, const std::vector<std:
     return true;
 }
 
+double RangeGap(double duration) {
+    return std::min(1.0, std::max(0.1, duration * 0.02));
+}
+
+double SnapStep(double duration) {
+    if (duration > 600.0) return 15.0;
+    if (duration > 180.0) return 5.0;
+    if (duration > 45.0) return 1.0;
+    if (duration > 15.0) return 0.5;
+    return 0.1;
+}
+
+void EffectiveRange(double& s, double& e) {
+    const double d = g.info.duration;
+    s = std::max(0.0, std::min(g.rangeStart, d));
+    e = std::max(s, std::min(g.rangeEnd, d));
+    if (e - s < std::min(0.05, d * 0.5)) {
+        s = 0.0;
+        e = d;
+    }
+}
+
+bool IsFullRange() {
+    double s = 0.0, e = 0.0;
+    EffectiveRange(s, e);
+    return s <= 0.001 && e >= g.info.duration - 0.001;
+}
+
+void MarkRangeChanged() {
+    if (g.frames.empty()) return;
+    g.dirty = true;
+    g.status = L"Range changed. Click Extract frames to rebuild the sheet.";
+    g.statusError = false;
+}
+
+Hit NearestHandle(int x) {
+    const double d = g.info.duration;
+    if (!(d > 0.0) || g.trimTrack.Width <= 0.0f) return Hit::RangeStart;
+    double s = 0.0, e = 0.0;
+    EffectiveRange(s, e);
+    const float sx = g.trimTrack.X + (float)(s / d) * g.trimTrack.Width;
+    const float ex = g.trimTrack.X + (float)(e / d) * g.trimTrack.Width;
+    return std::fabs((float)x - sx) <= std::fabs((float)x - ex) ? Hit::RangeStart : Hit::RangeEnd;
+}
+
+void UpdateDragRange(int x) {
+    const double d = g.info.duration;
+    if (!(d > 0.0) || g.trimTrack.Width <= 0.0f) return;
+    double t = (double)((float)x - g.trimTrack.X) / (double)g.trimTrack.Width * d;
+    t = std::max(0.0, std::min(t, d));
+    const double snap = SnapStep(d);
+    t = std::max(0.0, std::min(std::round(t / snap) * snap, d));
+    const double gap = RangeGap(d);
+    bool changed = false;
+    if (g.dragHandle == Hit::RangeStart) {
+        const double ns = std::max(0.0, std::min(t, g.rangeEnd - gap));
+        if (ns != g.rangeStart) {
+            g.rangeStart = ns;
+            changed = true;
+        }
+    } else if (g.dragHandle == Hit::RangeEnd) {
+        const double ne = std::min(d, std::max(t, g.rangeStart + gap));
+        if (ne != g.rangeEnd) {
+            g.rangeEnd = ne;
+            changed = true;
+        }
+    }
+    if (changed) {
+        MarkRangeChanged();
+        InvalidateRect(g.hwnd, nullptr, FALSE);
+    }
+}
+
 void ClearResult() {
     FreeFrames(g.frames);
     delete g.sheet;
@@ -237,6 +321,7 @@ void ClearResult() {
     g.sheetCols = 0;
     g.sheetRows = 0;
     g.hint.clear();
+    g.dirty = false;
 }
 
 void UpdatePreview() {
@@ -278,8 +363,11 @@ void RebuildSheet() {
     opt.showNumbers = g.showNumbers;
     opt.showTime = g.showTime;
     opt.light = g.light;
+    opt.fill = g.fill;
+    opt.showHeader = g.showHeader;
     opt.format = g.formatIndex == 1 ? ImageFormat::Jpeg : ImageFormat::Png;
     g.sheet = RenderSheet(g.frames, g.info, BaseName(g.info.path), opt, g.sheetCols, g.sheetRows);
+    g.dirty = false;
     if (g.sheet) {
         g.hint = FormatString(L"%d frames  |  grid %dx%d  |  %dx%d px", (int)g.frames.size(), g.sheetCols, g.sheetRows,
                               (int)g.sheet->GetWidth(), (int)g.sheet->GetHeight());
@@ -298,6 +386,9 @@ void LoadVideoFile(const std::wstring& path) {
     ClearResult();
     g.info = info;
     g.hasVideo = true;
+    g.rangeStart = 0.0;
+    g.rangeEnd = info.duration;
+    g.dragHandle = Hit::None;
     WIN32_FILE_ATTRIBUTE_DATA fad;
     g.fileSize = 0;
     if (GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad)) {
@@ -321,14 +412,17 @@ void StartExtract() {
     HWND hwnd = g.hwnd;
     std::wstring path = g.info.path;
     int count = g.frameCount;
-    g.worker = std::thread([hwnd, path, count]() {
+    double from = 0.0;
+    double to = 0.0;
+    EffectiveRange(from, to);
+    g.worker = std::thread([hwnd, path, count, from, to]() {
         CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         auto* result = new DecodeResult();
         *result = DecodeVideoFrames(path, count, [hwnd](int done, int total) -> bool {
             if (g.cancelFlag.load()) return false;
             PostMessageW(hwnd, WM_APP_PROGRESS, (WPARAM)done, (LPARAM)total);
             return !g.cancelFlag.load();
-        });
+        }, from, to);
         PostMessageW(hwnd, WM_APP_DONE, 0, (LPARAM)result);
         CoUninitialize();
     });
@@ -344,6 +438,8 @@ void FinishExtract(DecodeResult* raw) {
         ClearResult();
         g.frames = std::move(r->frames);
         g.info = r->info;
+        g.rangeStart = std::max(0.0, std::min(g.rangeStart, g.info.duration));
+        g.rangeEnd = std::min(g.info.duration, std::max(g.rangeStart, g.rangeEnd));
         g.status = FormatString(L"Extracted %d frames.", (int)g.frames.size());
         g.statusError = false;
         RebuildSheet();
@@ -373,7 +469,7 @@ void SaveSheetDialog() {
     const ImageFormat fmt = (ext == L".jpg" || ext == L".jpeg") ? ImageFormat::Jpeg : ImageFormat::Png;
 
     std::vector<uint8_t> bytes;
-    if (!EncodeBitmap(g.sheet, fmt, bytes, 92) || !WriteAllBytes(path, bytes)) {
+    if (!EncodeBitmap(g.sheet, fmt, bytes, (ULONG)kQualities[g.qualityIndex]) || !WriteAllBytes(path, bytes)) {
         g.status = L"Could not save the sheet. Check the folder and try again.";
         g.statusError = true;
     } else {
@@ -401,7 +497,7 @@ void ExportZipDialog() {
     bool ok = true;
     for (size_t i = 0; i < g.frames.size(); i++) {
         std::vector<uint8_t> bytes;
-        if (!EncodeBitmap(g.frames[i].bitmap, fmt, bytes, 92)) {
+        if (!EncodeBitmap(g.frames[i].bitmap, fmt, bytes, (ULONG)kQualities[g.qualityIndex])) {
             ok = false;
             break;
         }
@@ -422,16 +518,16 @@ void ExportZipDialog() {
 void ComputeLayout() {
     const float W = (float)g.cw;
     const float H = (float)g.ch;
-    const float margin = S(26);
-    const float headerTop = S(22);
-    const float headerH = S(66);
+    const float margin = S(20);
+    const float headerTop = S(14);
+    const float headerH = S(56);
     const float top = headerTop + headerH + S(10);
-    const float bottom = H - margin;
+    const float bottom = H - S(16);
 
-    g.panelL = RectF(margin, top, S(344), std::max(S(200.0f), bottom - top));
-    const float rx = margin + S(344) + S(20);
+    g.panelL = RectF(margin, top, S(348), std::max(S(200.0f), bottom - top));
+    const float rx = margin + S(348) + S(18);
     g.panelR = RectF(rx, top, std::max(S(200.0f), W - rx - margin), std::max(S(200.0f), bottom - top));
-    g.logoRect = RectF(margin, headerTop + S(8), S(46), S(46));
+    g.logoRect = RectF(margin, headerTop + S(6), S(44), S(44));
 
     for (Control& c : g.ctrl) {
         c.enabled = false;
@@ -443,62 +539,86 @@ void ComputeLayout() {
     const bool canSave = g.sheet != nullptr && idle;
     const bool canZip = !g.frames.empty() && idle;
 
-    const float px = g.panelL.X + S(20);
-    const float pw = g.panelL.Width - S(40);
-    float y = g.panelL.Y + S(20);
+    const float px = g.panelL.X + S(18);
+    const float pw = g.panelL.Width - S(36);
+    float y = g.panelL.Y + S(16);
 
     auto set = [&](Hit h, const RectF& r, bool en) {
         g.C(h).rect = r;
         g.C(h).enabled = en;
     };
 
-    set(Hit::Open, RectF(px, y, pw, S(46)), idle);
-    y += S(46) + S(12);
-    g.fileRect = RectF(px, y, pw, S(48));
-    y += S(48) + S(10);
+    set(Hit::Open, RectF(px, y, pw, S(42)), idle);
+    y += S(42) + S(10);
+    g.fileRect = RectF(px, y, pw, S(44));
+    y += S(44) + S(8);
 
-    const float rowH = S(38);
+    const float rowH = S(31);
+    const float boxW = S(124);
     auto row = [&](Hit prev, Hit next, bool prevEn, bool nextEn) {
-        const float bx = px + pw - S(128);
-        const float by = y + (rowH - S(30)) / 2.0f;
-        set(prev, RectF(bx, by, S(34), S(30)), prevEn);
-        set(next, RectF(bx + S(128) - S(34), by, S(34), S(30)), nextEn);
+        const float bx = px + pw - boxW;
+        const float by = y + (rowH - S(28)) / 2.0f;
+        set(prev, RectF(bx, by, S(34), S(28)), prevEn);
+        set(next, RectF(bx + boxW - S(34), by, S(34), S(28)), nextEn);
         y += rowH;
     };
     row(Hit::FramesPrev, Hit::FramesNext, canExtract && g.frameCount > 2, canExtract && g.frameCount < 40);
     row(Hit::ColsPrev, Hit::ColsNext, canExtract && g.colsIndex > 0, canExtract && g.colsIndex < kColsCount - 1);
     row(Hit::WidthPrev, Hit::WidthNext, canExtract && g.widthIndex > 0, canExtract && g.widthIndex < 3);
     row(Hit::FormatPrev, Hit::FormatNext, canExtract && g.formatIndex > 0, canExtract && g.formatIndex < 1);
+    row(Hit::QualityPrev, Hit::QualityNext, canExtract && g.formatIndex == 1 && g.qualityIndex > 0,
+        canExtract && g.formatIndex == 1 && g.qualityIndex < 3);
+    y += S(4);
+
+    const float colW = (pw - S(8)) / 2.0f;
+    int toggleIndex = 0;
+    auto toggle = [&](Hit h, bool en) {
+        const int col = toggleIndex % 2;
+        set(h, RectF(px + col * (colW + S(8)), y, colW, S(30)), en);
+        if (col == 1) y += S(30);
+        toggleIndex++;
+    };
+    toggle(Hit::ToggleNumbers, canExtract);
+    toggle(Hit::ToggleTime, canExtract);
+    toggle(Hit::ToggleLight, canExtract);
+    toggle(Hit::ToggleFill, canExtract);
+    toggle(Hit::ToggleHeader, canExtract);
+    if (toggleIndex % 2 == 1) y += S(30);
     y += S(6);
 
-    auto toggle = [&](Hit h) {
-        set(h, RectF(px, y, pw, S(34)), canExtract);
-        y += S(34);
-    };
-    toggle(Hit::ToggleNumbers);
-    toggle(Hit::ToggleTime);
-    toggle(Hit::ToggleLight);
-    y += S(8);
-
-    set(Hit::Extract, RectF(px, y, pw, S(46)), canExtract);
-    y += S(46) + S(8);
-    if (g.busy.load()) {
-        set(Hit::Cancel, RectF(px, y, pw, S(38)), true);
-        y += S(38) + S(8);
-    }
-    set(Hit::SaveSheet, RectF(px, y, pw, S(40)), canSave);
-    y += S(40) + S(8);
-    set(Hit::ExportZip, RectF(px, y, pw, S(40)), canZip);
-    y += S(40) + S(12);
-    g.progressRect = RectF(px, y, pw, S(44));
+    set(Hit::Extract, RectF(px, y, pw, S(44)), canExtract);
     y += S(44) + S(6);
-    g.statusRect = RectF(px, y, pw, std::max(S(20.0f), g.panelL.Y + g.panelL.Height - S(18) - y));
+    if (g.busy.load()) {
+        set(Hit::Cancel, RectF(px, y, pw, S(34)), true);
+        y += S(34) + S(6);
+    }
+    const float halfW = (pw - S(8)) / 2.0f;
+    set(Hit::SaveSheet, RectF(px, y, halfW, S(36)), canSave);
+    set(Hit::ExportZip, RectF(px + halfW + S(8), y, halfW, S(36)), canZip);
+    y += S(36) + S(8);
+    g.progressRect = RectF(px, y, pw, S(40));
+    y += S(40) + S(4);
+    g.statusRect = RectF(px, y, pw, std::max(S(20.0f), g.panelL.Y + g.panelL.Height - S(12) - y));
 
-    g.previewTitleRect = RectF(g.panelR.X + S(20), g.panelR.Y + S(18), g.panelR.Width - S(40), S(24));
-    const float sy = g.previewTitleRect.Y + S(24) + S(12);
-    const float hintH = S(26);
-    g.hintRect = RectF(g.panelR.X + S(20), g.panelR.Y + g.panelR.Height - S(16) - hintH, g.panelR.Width - S(40), hintH);
-    g.stageRect = RectF(g.panelR.X + S(20), sy, g.panelR.Width - S(40), std::max(S(60.0f), g.hintRect.Y - S(6) - sy));
+    g.previewTitleRect = RectF(g.panelR.X + S(18), g.panelR.Y + S(14), g.panelR.Width - S(36), S(22));
+    const float hintH = S(24);
+    g.hintRect = RectF(g.panelR.X + S(18), g.panelR.Y + g.panelR.Height - S(12) - hintH, g.panelR.Width - S(36), hintH);
+    g.trimBlock = RectF(g.panelR.X + S(18), g.hintRect.Y - S(10) - S(64), g.panelR.Width - S(36), S(64));
+    g.trimLabelRect = RectF(g.trimBlock.X, g.trimBlock.Y, g.trimBlock.Width, S(20));
+    g.trimTrack = RectF(g.trimBlock.X + S(10), g.trimBlock.Y + S(28) + S(13) - S(3), g.trimBlock.Width - S(20), S(6));
+    g.trimHit = RectF(g.trimBlock.X, g.trimBlock.Y + S(22), g.trimBlock.Width, S(40));
+
+    const double dur = g.hasVideo ? g.info.duration : 0.0;
+    double rs = 0.0, re = 0.0;
+    if (g.hasVideo) EffectiveRange(rs, re);
+    const float sx = dur > 0.0 ? g.trimTrack.X + (float)(rs / dur) * g.trimTrack.Width : g.trimTrack.X;
+    const float ex = dur > 0.0 ? g.trimTrack.X + (float)(re / dur) * g.trimTrack.Width : g.trimTrack.X + g.trimTrack.Width;
+    const float hw = S(13);
+    set(Hit::RangeStart, RectF(sx - hw, g.trimBlock.Y + S(22), hw * 2.0f, S(40)), canExtract);
+    set(Hit::RangeEnd, RectF(ex - hw, g.trimBlock.Y + S(22), hw * 2.0f, S(40)), canExtract);
+
+    const float sy = g.previewTitleRect.Y + S(22) + S(10);
+    g.stageRect = RectF(g.panelR.X + S(18), sy, g.panelR.Width - S(36), std::max(S(60.0f), g.trimBlock.Y - S(8) - sy));
 }
 
 enum class BtnKind { Primary, Ghost, Danger };
@@ -563,12 +683,12 @@ void DrawChevron(Graphics& gfx, float cx, float cy, float size, bool left, const
 
 void DrawStepperRow(Graphics& gfx, const RectF& row, const std::wstring& label, const std::wstring& value, bool rowEnabled,
                     Hit prev, Hit next) {
-    Font lf = MakeFont(S(13.0f));
+    Font lf = MakeFont(S(12.8f));
     UiText(gfx, label, lf, rowEnabled ? Rgb(0x93a0b4) : Rgb(0x5c687d),
-           RectF(row.X, row.Y, row.Width - S(138), row.Height), StringAlignmentNear);
-    const RectF box(row.X + row.Width - S(128), row.Y + (row.Height - S(30)) / 2.0f, S(128), S(30));
-    FillRound(gfx, box, S(9), Rgb(0x0d1118));
-    StrokeRound(gfx, box, S(9), Rgb(0x283246));
+           RectF(row.X, row.Y, row.Width - S(132), row.Height), StringAlignmentNear);
+    const RectF box(row.X + row.Width - S(124), row.Y + (row.Height - S(26)) / 2.0f, S(124), S(26));
+    FillRound(gfx, box, S(8), Rgb(0x0d1118));
+    StrokeRound(gfx, box, S(8), Rgb(0x283246));
 
     const RectF pr = g.C(prev).rect;
     const RectF nr = g.C(next).rect;
@@ -576,28 +696,80 @@ void DrawStepperRow(Graphics& gfx, const RectF& row, const std::wstring& label, 
     Color cN = cP;
     if (rowEnabled && g.hover == prev) cP = Rgb(0x5aa9ff);
     if (rowEnabled && g.hover == next) cN = Rgb(0x5aa9ff);
-    DrawChevron(gfx, pr.X + pr.Width / 2.0f, pr.Y + pr.Height / 2.0f, S(4.2f), true, cP);
-    DrawChevron(gfx, nr.X + nr.Width / 2.0f, nr.Y + nr.Height / 2.0f, S(4.2f), false, cN);
+    DrawChevron(gfx, pr.X + pr.Width / 2.0f, pr.Y + pr.Height / 2.0f, S(4.0f), true, cP);
+    DrawChevron(gfx, nr.X + nr.Width / 2.0f, nr.Y + nr.Height / 2.0f, S(4.0f), false, cN);
 
-    Font vf = MakeFont(S(13.5f), FontStyleBold);
+    Font vf = MakeFont(S(13.0f), FontStyleBold);
     UiText(gfx, value, vf, rowEnabled ? Rgb(0xe8ecf2) : Rgb(0x5c687d), box, StringAlignmentCenter);
 }
 
-void DrawToggleRow(Graphics& gfx, const RectF& row, const std::wstring& label, bool on, bool enabled, bool hover) {
-    Font lf = MakeFont(S(13.0f));
+void DrawToggleCell(Graphics& gfx, const RectF& cell, const std::wstring& label, bool on, bool enabled, bool hover) {
+    Font lf = MakeFont(S(12.8f));
     UiText(gfx, label, lf, enabled ? Rgb(0xe1e7ef) : Rgb(0x5c687d),
-           RectF(row.X, row.Y, row.Width - S(62), row.Height), StringAlignmentNear);
-    const RectF sw(row.X + row.Width - S(42), row.Y + (row.Height - S(24)) / 2.0f, S(42), S(24));
+           RectF(cell.X, cell.Y, cell.Width - S(42), cell.Height), StringAlignmentNear, StringAlignmentCenter, false, true);
+    const float swW = S(36);
+    const float swH = S(20);
+    const RectF sw(cell.X + cell.Width - swW, cell.Y + (cell.Height - swH) / 2.0f, swW, swH);
     Color track = on ? Rgb(0x5aa9ff) : Rgb(0x2a3344);
     if (!enabled) track = on ? Rgb(0x2c4a6e) : Rgb(0x1f2733);
-    FillRound(gfx, sw, S(12), track);
+    FillRound(gfx, sw, swH / 2.0f, track);
     if (enabled && hover) {
-        StrokeRound(gfx, RectF(sw.X - S(3), sw.Y - S(3), sw.Width + S(6), sw.Height + S(6)), S(14), Color(110, 90, 169, 255));
+        StrokeRound(gfx, RectF(sw.X - S(3), sw.Y - S(3), sw.Width + S(6), sw.Height + S(6)), S(13), Color(110, 90, 169, 255));
     }
-    const float kr = S(9);
-    const float kx = on ? sw.X + sw.Width - S(3) - kr : sw.X + S(3) + kr;
+    const float kr = S(7.5f);
+    const float kx = on ? sw.X + sw.Width - S(2.5f) - kr : sw.X + S(2.5f) + kr;
     SolidBrush knob(on ? Color(255, 255, 255, 255) : (enabled ? Rgb(0xcfd8e6) : Rgb(0x7a8598)));
-    gfx.FillEllipse(&knob, kx - kr, sw.Y + S(12) - kr, kr * 2.0f, kr * 2.0f);
+    gfx.FillEllipse(&knob, kx - kr, sw.Y + swH / 2.0f - kr, kr * 2.0f, kr * 2.0f);
+}
+
+void DrawTrimBar(Graphics& gfx) {
+    const bool enabled = g.hasVideo && !g.busy.load();
+    Font lf = MakeFont(S(12.8f));
+    UiText(gfx, L"Time range", lf, enabled ? Rgb(0x93a0b4) : Rgb(0x5c687d),
+           RectF(g.trimLabelRect.X, g.trimLabelRect.Y, S(110), g.trimLabelRect.Height), StringAlignmentNear);
+    std::wstring value = L"Open a video to choose a range";
+    if (g.hasVideo) {
+        double s = 0.0, e = 0.0;
+        EffectiveRange(s, e);
+        value = FormatClock(s, g.info.duration) + L"  -  " + FormatClock(e, g.info.duration);
+        value += IsFullRange() ? L"   (full video)" : L"   (trimmed)";
+    }
+    Font vf = MakeFont(S(12.8f), FontStyleBold);
+    UiText(gfx, value, vf, enabled ? Rgb(0xc7d3e3) : Rgb(0x5c687d), g.trimLabelRect, StringAlignmentFar);
+
+    const RectF tr = g.trimTrack;
+    FillRound(gfx, tr, S(3), enabled ? Rgb(0x1e2633) : Rgb(0x161c26));
+    if (!g.hasVideo) return;
+
+    double s = 0.0, e = 0.0;
+    EffectiveRange(s, e);
+    const double dur = g.info.duration > 0.0 ? g.info.duration : 1.0;
+    const float sx = tr.X + (float)(s / dur) * tr.Width;
+    const float ex = tr.X + (float)(e / dur) * tr.Width;
+    if (ex - sx > S(2.0f)) {
+        const float rad = std::min(S(3.0f), (ex - sx) / 2.0f);
+        if (enabled) FillRoundGradient(gfx, RectF(sx, tr.Y, ex - sx, tr.Height), rad, 0x5aa9ff, 0x7c5cff);
+        else FillRound(gfx, RectF(sx, tr.Y, ex - sx, tr.Height), rad, Rgb(0x2c4a6e));
+    }
+
+    const float cy = tr.Y + tr.Height / 2.0f;
+    const float hh = S(11.0f);
+    const float hwd = S(4.5f);
+    auto handle = [&](float cx, Hit kind) {
+        const bool active = g.dragHandle == kind;
+        const bool hot = enabled && (active || g.hover == kind);
+        const Color fill = hot ? Rgb(0xffffff) : (enabled ? Rgb(0xdfe7f3) : Rgb(0x55627a));
+        const Color border = hot ? Rgb(0x5aa9ff) : (enabled ? Rgb(0x8b98ad) : Rgb(0x3a4557));
+        const RectF hr(cx - hwd, cy - hh, hwd * 2.0f, hh * 2.0f);
+        FillRound(gfx, hr, S(4), fill);
+        StrokeRound(gfx, hr, S(4), border, S(1.4f));
+        Pen grip(border, S(1.2f));
+        grip.SetStartCap(LineCapRound);
+        grip.SetEndCap(LineCapRound);
+        gfx.DrawLine(&grip, cx, cy - S(3.5f), cx, cy + S(3.5f));
+    };
+    handle(sx, Hit::RangeStart);
+    handle(ex, Hit::RangeEnd);
 }
 
 void DrawUI(Graphics& gfx, int W, int H) {
@@ -608,11 +780,11 @@ void DrawUI(Graphics& gfx, int W, int H) {
     Glow(gfx, W * 0.9f, -S(30), S(560), S(320), Color(50, 124, 92, 255), Color(0, 124, 92, 255));
     Glow(gfx, W * 0.02f, -S(20), S(480), S(280), Color(38, 90, 169, 255), Color(0, 90, 169, 255));
 
-    FillRoundGradient(gfx, g.logoRect, S(14), 0x5aa9ff, 0x7c5cff);
+    FillRoundGradient(gfx, g.logoRect, S(13), 0x5aa9ff, 0x7c5cff);
     {
         const float cx = g.logoRect.X + g.logoRect.Width / 2.0f;
         const float cy = g.logoRect.Y + g.logoRect.Height / 2.0f;
-        const float cell = S(10);
+        const float cell = S(9.5f);
         const float gap = S(4);
         const float sx = cx - (cell * 2 + gap) / 2.0f;
         const float sy = cy - (cell * 2 + gap) / 2.0f;
@@ -626,11 +798,24 @@ void DrawUI(Graphics& gfx, int W, int H) {
 
     const float tx = g.logoRect.X + g.logoRect.Width + S(14);
     {
-        Font titleFont = MakeFont(S(24.0f), FontStyleBold);
-        UiText(gfx, L"Frames", titleFont, Rgb(0xf2f5fa), RectF(tx, g.logoRect.Y - S(3), S(300), S(30)), StringAlignmentNear);
+        Font titleFont = MakeFont(S(23.0f), FontStyleBold);
+        UiText(gfx, L"Frames", titleFont, Rgb(0xf2f5fa), RectF(tx, g.logoRect.Y - S(4), S(300), S(30)), StringAlignmentNear);
+        StringFormat mf;
+        mf.SetFormatFlags(StringFormatFlagsNoWrap);
+        RectF measured;
+        gfx.MeasureString(L"Frames", -1, &titleFont, PointF(0.0f, 0.0f), &mf, &measured);
+        const std::wstring vt = std::wstring(L"v") + kVersion;
+        Font vf = MakeFont(S(11.0f), FontStyleBold);
+        RectF vb;
+        gfx.MeasureString(vt.c_str(), -1, &vf, PointF(0.0f, 0.0f), &mf, &vb);
+        const RectF chip(tx + measured.Width - S(2), g.logoRect.Y + S(1), vb.Width + S(18), S(20));
+        FillRound(gfx, chip, S(10), Color(46, 90, 169, 255));
+        StrokeRound(gfx, chip, S(10), Color(120, 124, 92, 255));
+        UiText(gfx, vt, vf, Rgb(0xbcd7ff), chip, StringAlignmentCenter);
+
         Font subFont = MakeFont(S(12.8f));
         UiText(gfx, L"Turn a video into a numbered frame sheet. Everything stays on this PC.", subFont, Rgb(0x93a0b4),
-               RectF(tx, g.logoRect.Y + S(26), S(620), S(22)), StringAlignmentNear, StringAlignmentCenter, false, true);
+               RectF(tx, g.logoRect.Y + S(25), S(620), S(20)), StringAlignmentNear, StringAlignmentCenter, false, true);
     }
 
     {
@@ -641,7 +826,7 @@ void DrawUI(Graphics& gfx, int W, int H) {
         RectF box;
         gfx.MeasureString(pillText.c_str(), -1, &pf, PointF(0.0f, 0.0f), &mf, &box);
         const float pw = box.Width + S(30);
-        const float ph = S(30);
+        const float ph = S(28);
         RectF pill(g.panelR.X + g.panelR.Width - pw, g.logoRect.Y + S(8), pw, ph);
         FillRound(gfx, pill, ph / 2.0f, Color(150, 20, 25, 34));
         StrokeRound(gfx, pill, ph / 2.0f, Rgb(0x2b3547));
@@ -664,24 +849,24 @@ void DrawUI(Graphics& gfx, int W, int H) {
         FillRound(gfx, fr, S(10), Rgb(0x0c1017));
         StrokeRound(gfx, fr, S(10), Rgb(0x1f2734));
         if (g.hasVideo) {
-            Font nf = MakeFont(S(13.2f), FontStyleBold);
-            UiText(gfx, g.info.fileName, nf, Rgb(0xe8ecf2), RectF(fr.X + S(12), fr.Y + S(6), fr.Width - S(24), S(20)),
+            Font nf = MakeFont(S(13.0f), FontStyleBold);
+            UiText(gfx, g.info.fileName, nf, Rgb(0xe8ecf2), RectF(fr.X + S(12), fr.Y + S(5), fr.Width - S(24), S(19)),
                    StringAlignmentNear, StringAlignmentCenter, false, true);
-            Font mf = MakeFont(S(12.0f));
+            Font mf = MakeFont(S(11.8f));
             const std::wstring meta = FormatString(L"%dx%d  -  %s  -  %s", g.info.width, g.info.height,
                                                    FormatTime(g.info.duration).c_str(), FormatBytes(g.fileSize).c_str());
-            UiText(gfx, meta, mf, Rgb(0x93a0b4), RectF(fr.X + S(12), fr.Y + S(25), fr.Width - S(24), S(18)),
+            UiText(gfx, meta, mf, Rgb(0x93a0b4), RectF(fr.X + S(12), fr.Y + S(23), fr.Width - S(24), S(17)),
                    StringAlignmentNear, StringAlignmentCenter, false, true);
         } else {
             Font mf = MakeFont(S(12.5f));
-            UiText(gfx, L"No video loaded", mf, Rgb(0x6c788c), fr, StringAlignmentCenter);
+            UiText(gfx, L"No video loaded  -  drop a video file here", mf, Rgb(0x6c788c), fr, StringAlignmentCenter);
         }
     }
 
-    float y = g.fileRect.Y + g.fileRect.Height + S(10);
-    const float px = g.panelL.X + S(20);
-    const float pw = g.panelL.Width - S(40);
-    const float rowH = S(38);
+    float y = g.fileRect.Y + g.fileRect.Height + S(8);
+    const float px = g.panelL.X + S(18);
+    const float pw = g.panelL.Width - S(36);
+    const float rowH = S(31);
     auto rowRect = [&]() {
         RectF r(px, y, pw, rowH);
         y += rowH;
@@ -695,11 +880,15 @@ void DrawUI(Graphics& gfx, int W, int H) {
                    Hit::WidthNext);
     DrawStepperRow(gfx, rowRect(), L"Image format", g.formatIndex == 1 ? L"JPEG" : L"PNG", rowsEnabled, Hit::FormatPrev,
                    Hit::FormatNext);
-    y += S(6);
+    DrawStepperRow(gfx, rowRect(), L"JPEG quality", FormatString(L"%d%%", kQualities[g.qualityIndex]),
+                   rowsEnabled && g.formatIndex == 1, Hit::QualityPrev, Hit::QualityNext);
+    y += S(4);
 
-    DrawToggleRow(gfx, g.C(Hit::ToggleNumbers).rect, L"Show frame numbers", g.showNumbers, rowsEnabled, g.hover == Hit::ToggleNumbers);
-    DrawToggleRow(gfx, g.C(Hit::ToggleTime).rect, L"Show timestamps", g.showTime, rowsEnabled, g.hover == Hit::ToggleTime);
-    DrawToggleRow(gfx, g.C(Hit::ToggleLight).rect, L"Light sheet background", g.light, rowsEnabled, g.hover == Hit::ToggleLight);
+    DrawToggleCell(gfx, g.C(Hit::ToggleNumbers).rect, L"Numbers", g.showNumbers, rowsEnabled, g.hover == Hit::ToggleNumbers);
+    DrawToggleCell(gfx, g.C(Hit::ToggleTime).rect, L"Timestamps", g.showTime, rowsEnabled, g.hover == Hit::ToggleTime);
+    DrawToggleCell(gfx, g.C(Hit::ToggleLight).rect, L"Light sheet", g.light, rowsEnabled, g.hover == Hit::ToggleLight);
+    DrawToggleCell(gfx, g.C(Hit::ToggleFill).rect, L"Fill cells", g.fill, rowsEnabled, g.hover == Hit::ToggleFill);
+    DrawToggleCell(gfx, g.C(Hit::ToggleHeader).rect, L"Sheet header", g.showHeader, rowsEnabled, g.hover == Hit::ToggleHeader);
 
     DrawButton(gfx, g.C(Hit::Extract).rect, g.busy.load() ? L"Extracting..." : L"Extract frames", BtnKind::Primary,
                g.C(Hit::Extract).enabled, g.hover == Hit::Extract, g.pressed == Hit::Extract);
@@ -708,7 +897,7 @@ void DrawUI(Graphics& gfx, int W, int H) {
     }
     DrawButton(gfx, g.C(Hit::SaveSheet).rect, L"Save sheet", BtnKind::Ghost, g.C(Hit::SaveSheet).enabled, g.hover == Hit::SaveSheet,
                g.pressed == Hit::SaveSheet);
-    DrawButton(gfx, g.C(Hit::ExportZip).rect, L"Export frames as ZIP", BtnKind::Ghost, g.C(Hit::ExportZip).enabled,
+    DrawButton(gfx, g.C(Hit::ExportZip).rect, L"Export ZIP", BtnKind::Ghost, g.C(Hit::ExportZip).enabled,
                g.hover == Hit::ExportZip, g.pressed == Hit::ExportZip);
 
     if (g.busy.load()) {
@@ -717,11 +906,11 @@ void DrawUI(Graphics& gfx, int W, int H) {
         const int pct = g.progressTotal > 0 ? (int)llround(100.0 * g.progressDone / g.progressTotal) : 0;
         UiText(gfx, g.progressLabel, lf, Rgb(0x93a0b4), RectF(pr.X, pr.Y, pr.Width - S(50), S(18)), StringAlignmentNear);
         UiText(gfx, FormatString(L"%d%%", pct), lf, Rgb(0x93a0b4), RectF(pr.X, pr.Y, pr.Width, S(18)), StringAlignmentFar);
-        const RectF bar(pr.X, pr.Y + S(26), pr.Width, S(8));
-        FillRound(gfx, bar, S(4), Rgb(0x1e2633));
+        const RectF bar(pr.X, pr.Y + S(24), pr.Width, S(7));
+        FillRound(gfx, bar, S(3.5f), Rgb(0x1e2633));
         if (pct > 0) {
-            const float fw = std::max(S(8.0f), bar.Width * (pct / 100.0f));
-            FillRoundGradient(gfx, RectF(bar.X, bar.Y, std::min(fw, bar.Width), bar.Height), S(4), 0x5aa9ff, 0x7c5cff);
+            const float fw = std::max(S(7.0f), bar.Width * (pct / 100.0f));
+            FillRoundGradient(gfx, RectF(bar.X, bar.Y, std::min(fw, bar.Width), bar.Height), S(3.5f), 0x5aa9ff, 0x7c5cff);
         }
     }
 
@@ -738,6 +927,10 @@ void DrawUI(Graphics& gfx, int W, int H) {
         gfx.FillEllipse(&dotBrush, tr.X, tr.Y + tr.Height / 2.0f - dr, dr * 2, dr * 2);
         Font tf = MakeFont(S(14.0f), FontStyleBold);
         UiText(gfx, L"Preview", tf, Rgb(0xe8ecf2), RectF(tr.X + S(16), tr.Y, tr.Width - S(16), tr.Height), StringAlignmentNear);
+        if (g.dirty) {
+            Font nf = MakeFont(S(12.0f), FontStyleBold);
+            UiText(gfx, L"Range changed - click Extract frames to rebuild", nf, Rgb(0xffc46b), tr, StringAlignmentFar);
+        }
     }
 
     {
@@ -764,6 +957,8 @@ void DrawUI(Graphics& gfx, int W, int H) {
                    StringAlignmentCenter, true);
         }
     }
+
+    DrawTrimBar(gfx);
 
     if (!g.hint.empty()) {
         Font hf = MakeFont(S(12.0f));
@@ -871,6 +1066,14 @@ void Activate(Hit h) {
             if (g.formatIndex < 1) g.formatIndex++;
             SettingsChanged();
             break;
+        case Hit::QualityPrev:
+            if (g.qualityIndex > 0) g.qualityIndex--;
+            InvalidateRect(g.hwnd, nullptr, FALSE);
+            break;
+        case Hit::QualityNext:
+            if (g.qualityIndex < 3) g.qualityIndex++;
+            InvalidateRect(g.hwnd, nullptr, FALSE);
+            break;
         case Hit::ToggleNumbers:
             g.showNumbers = !g.showNumbers;
             SettingsChanged();
@@ -883,9 +1086,49 @@ void Activate(Hit h) {
             g.light = !g.light;
             SettingsChanged();
             break;
+        case Hit::ToggleFill:
+            g.fill = !g.fill;
+            SettingsChanged();
+            break;
+        case Hit::ToggleHeader:
+            g.showHeader = !g.showHeader;
+            SettingsChanged();
+            break;
         default: break;
     }
     InvalidateRect(g.hwnd, nullptr, FALSE);
+}
+
+bool InTrimArea(int x, int y) {
+    return (float)x >= g.trimHit.X && (float)x < g.trimHit.X + g.trimHit.Width && (float)y >= g.trimHit.Y &&
+           (float)y < g.trimHit.Y + g.trimHit.Height;
+}
+
+void OnMouseDown(HWND hwnd, int mx, int my, bool isDouble) {
+    if (g.hasVideo && !g.busy.load() && InTrimArea(mx, my)) {
+        if (isDouble) {
+            g.rangeStart = 0.0;
+            g.rangeEnd = g.info.duration;
+            g.dragHandle = Hit::None;
+            if (GetCapture() == hwnd) ReleaseCapture();
+            MarkRangeChanged();
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return;
+        }
+        Hit h = HitTest(mx, my);
+        if (h != Hit::RangeStart && h != Hit::RangeEnd) h = NearestHandle(mx);
+        g.dragHandle = h;
+        SetCapture(hwnd);
+        UpdateDragRange(mx);
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return;
+    }
+    Hit h = HitTest(mx, my);
+    if (h != Hit::None && g.C(h).enabled) {
+        g.pressed = h;
+        SetCapture(hwnd);
+        InvalidateRect(hwnd, nullptr, FALSE);
+    }
 }
 
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -912,8 +1155,15 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 TrackMouseEvent(&tme);
                 g.tracking = true;
             }
-            Hit h = HitTest(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
+            const int mx = GET_X_LPARAM(lParam);
+            const int my = GET_Y_LPARAM(lParam);
+            if (g.dragHandle != Hit::None) {
+                UpdateDragRange(mx);
+                return 0;
+            }
+            Hit h = HitTest(mx, my);
             if (h != Hit::None && !g.C(h).enabled) h = Hit::None;
+            if (h == Hit::None && g.hasVideo && !g.busy.load() && InTrimArea(mx, my)) h = NearestHandle(mx);
             if (h != g.hover) {
                 g.hover = h;
                 InvalidateRect(hwnd, nullptr, FALSE);
@@ -927,16 +1177,38 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
             return 0;
-        case WM_LBUTTONDOWN: {
-            Hit h = HitTest(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
-            if (h != Hit::None && g.C(h).enabled) {
-                g.pressed = h;
-                SetCapture(hwnd);
-                InvalidateRect(hwnd, nullptr, FALSE);
+        case WM_LBUTTONDOWN:
+            OnMouseDown(hwnd, GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam), false);
+            return 0;
+        case WM_LBUTTONDBLCLK:
+            OnMouseDown(hwnd, GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam), true);
+            return 0;
+        case WM_DROPFILES: {
+            HDROP drop = (HDROP)wParam;
+            std::wstring path;
+            if (DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0) > 0) {
+                wchar_t buf[4096] = L"";
+                if (DragQueryFileW(drop, 0, buf, _countof(buf)) > 0) path = buf;
+            }
+            DragFinish(drop);
+            if (!path.empty()) {
+                if (g.busy.load()) {
+                    g.status = L"Wait for the current extraction to finish before opening another video.";
+                    g.statusError = true;
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                } else {
+                    LoadVideoFile(path);
+                }
             }
             return 0;
         }
         case WM_LBUTTONUP: {
+            if (g.dragHandle != Hit::None) {
+                g.dragHandle = Hit::None;
+                if (GetCapture() == hwnd) ReleaseCapture();
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
             const Hit was = g.pressed;
             g.pressed = Hit::None;
             if (was != Hit::None) {
@@ -949,6 +1221,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         }
         case WM_CAPTURECHANGED:
             g.pressed = Hit::None;
+            g.dragHandle = Hit::None;
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         case WM_KEYDOWN:
@@ -962,8 +1235,14 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             break;
         case WM_GETMINMAXINFO: {
             auto* mmi = (MINMAXINFO*)lParam;
-            mmi->ptMinTrackSize.x = (LONG)S(1020.0f);
-            mmi->ptMinTrackSize.y = (LONG)S(780.0f);
+            RECT frame;
+            frame.left = 0;
+            frame.top = 0;
+            frame.right = 0;
+            frame.bottom = 0;
+            AdjustWindowRectEx(&frame, WS_OVERLAPPEDWINDOW, FALSE, 0);
+            mmi->ptMinTrackSize.x = (LONG)std::llround(960.0 * g.scale) + (frame.right - frame.left);
+            mmi->ptMinTrackSize.y = (LONG)std::llround(670.0 * g.scale) + (frame.bottom - frame.top);
             return 0;
         }
         case WM_DPICHANGED: {
@@ -998,6 +1277,29 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
+bool ParseClock(const std::wstring& text, double& out) {
+    if (text.empty()) return false;
+    double total = 0.0;
+    int parts = 0;
+    size_t pos = 0;
+    while (pos <= text.size()) {
+        const size_t colon = text.find(L':', pos);
+        const std::wstring piece = colon == std::wstring::npos ? text.substr(pos) : text.substr(pos, colon - pos);
+        if (piece.empty()) return false;
+        wchar_t* end = nullptr;
+        const double v = wcstod(piece.c_str(), &end);
+        if (!end || *end != L'\0' || v < 0.0 || !std::isfinite(v)) return false;
+        total = total * 60.0 + v;
+        parts++;
+        if (parts > 3) return false;
+        if (colon == std::wstring::npos) break;
+        pos = colon + 1;
+    }
+    if (parts == 0) return false;
+    out = total;
+    return true;
+}
+
 int BatchMain(const std::vector<std::wstring>& args) {
     if (args.size() < 3) return 2;
     const std::wstring video = args[1];
@@ -1005,10 +1307,17 @@ int BatchMain(const std::vector<std::wstring>& args) {
     int count = 12;
     int cols = 0;
     int width = 360;
+    int quality = 92;
     bool showNumbers = true;
     bool showTime = true;
     bool light = false;
+    bool fill = false;
+    bool showHeader = true;
     bool jpeg = false;
+    bool hasStart = false;
+    bool hasEnd = false;
+    double rangeStart = 0.0;
+    double rangeEnd = 0.0;
     std::wstring zipPath;
 
     for (size_t i = 3; i < args.size(); i++) {
@@ -1018,9 +1327,18 @@ int BatchMain(const std::vector<std::wstring>& args) {
             const std::wstring v = args[++i];
             cols = (v == L"auto") ? 0 : _wtoi(v.c_str());
         } else if (a == L"--width" && i + 1 < args.size()) width = _wtoi(args[++i].c_str());
-        else if (a == L"--no-numbers") showNumbers = false;
+        else if (a == L"--quality" && i + 1 < args.size()) quality = _wtoi(args[++i].c_str());
+        else if (a == L"--start" && i + 1 < args.size()) {
+            if (!ParseClock(args[++i], rangeStart)) return 2;
+            hasStart = true;
+        } else if (a == L"--end" && i + 1 < args.size()) {
+            if (!ParseClock(args[++i], rangeEnd)) return 2;
+            hasEnd = true;
+        } else if (a == L"--no-numbers") showNumbers = false;
         else if (a == L"--no-time") showTime = false;
+        else if (a == L"--no-header") showHeader = false;
         else if (a == L"--light") light = true;
+        else if (a == L"--fill") fill = true;
         else if (a == L"--jpeg") jpeg = true;
         else if (a == L"--zip" && i + 1 < args.size()) zipPath = args[++i];
     }
@@ -1035,8 +1353,21 @@ int BatchMain(const std::vector<std::wstring>& args) {
     if (cols < 0 || cols > 6) cols = 0;
     if (width < 100) width = 100;
     if (width > 1200) width = 1200;
+    if (quality < 50) quality = 50;
+    if (quality > 100) quality = 100;
 
-    DecodeResult r = DecodeVideoFrames(video, count, nullptr);
+    double from = 0.0;
+    double to = 0.0;
+    if (hasStart || hasEnd) {
+        VideoInfo probe;
+        if (!ProbeVideo(video, probe) || !(probe.duration > 0.0)) return 1;
+        from = hasStart ? rangeStart : 0.0;
+        to = hasEnd ? rangeEnd : probe.duration;
+        if (to > probe.duration) to = probe.duration;
+        if (from > probe.duration || to - from < 0.05) return 2;
+    }
+
+    DecodeResult r = DecodeVideoFrames(video, count, nullptr, from, to);
     if (!r.ok) {
         FreeFrames(r.frames);
         return 1;
@@ -1048,6 +1379,8 @@ int BatchMain(const std::vector<std::wstring>& args) {
     opt.showNumbers = showNumbers;
     opt.showTime = showTime;
     opt.light = light;
+    opt.fill = fill;
+    opt.showHeader = showHeader;
     opt.format = jpeg ? ImageFormat::Jpeg : ImageFormat::Png;
 
     int outCols = 0;
@@ -1056,7 +1389,7 @@ int BatchMain(const std::vector<std::wstring>& args) {
     int rc = 1;
     if (sheet) {
         std::vector<uint8_t> bytes;
-        if (EncodeBitmap(sheet, opt.format, bytes, 92) && WriteAllBytes(outPath, bytes)) rc = 0;
+        if (EncodeBitmap(sheet, opt.format, bytes, (ULONG)quality) && WriteAllBytes(outPath, bytes)) rc = 0;
         delete sheet;
     }
     if (rc == 0 && !zipPath.empty()) {
@@ -1064,7 +1397,7 @@ int BatchMain(const std::vector<std::wstring>& args) {
         const wchar_t* fext = jpeg ? L"jpg" : L"png";
         for (size_t i = 0; i < r.frames.size(); i++) {
             std::vector<uint8_t> bytes;
-            if (!EncodeBitmap(r.frames[i].bitmap, opt.format, bytes, 92)) {
+            if (!EncodeBitmap(r.frames[i].bitmap, opt.format, bytes, (ULONG)quality)) {
                 rc = 1;
                 break;
             }
@@ -1081,7 +1414,7 @@ int RunGui(HINSTANCE hinst, int show) {
     WNDCLASSEXW wc;
     ZeroMemory(&wc, sizeof(wc));
     wc.cbSize = sizeof(wc);
-    wc.style = CS_HREDRAW | CS_VREDRAW;
+    wc.style = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS;
     wc.lpfnWndProc = WndProc;
     wc.hInstance = hinst;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
@@ -1093,22 +1426,33 @@ int RunGui(HINSTANCE hinst, int show) {
     const UINT dpi = GetDpiForSystem();
     g.scale = dpi > 0 ? (float)dpi / 96.0f : 1.0f;
 
-    RECT rc;
-    rc.left = 0;
-    rc.top = 0;
-    rc.right = (LONG)(1200 * g.scale);
-    rc.bottom = (LONG)(800 * g.scale);
-    AdjustWindowRectEx(&rc, WS_OVERLAPPEDWINDOW, FALSE, 0);
-    const int w = rc.right - rc.left;
-    const int h = rc.bottom - rc.top;
-    const int sw = GetSystemMetrics(SM_CXSCREEN);
-    const int sh = GetSystemMetrics(SM_CYSCREEN);
-    HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"Frames - Video to Numbered Frame Sheet", WS_OVERLAPPEDWINDOW,
-                                (sw - w) / 2, (sh - h) / 2, w, h, nullptr, nullptr, hinst, nullptr);
+    RECT work;
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+    const int workW = work.right - work.left;
+    const int workH = work.bottom - work.top;
+    RECT frame;
+    frame.left = 0;
+    frame.top = 0;
+    frame.right = 0;
+    frame.bottom = 0;
+    AdjustWindowRectEx(&frame, WS_OVERLAPPEDWINDOW, FALSE, 0);
+    const int ncW = (int)(frame.right - frame.left);
+    const int ncH = (int)(frame.bottom - frame.top);
+    int w = (int)llround(1200.0 * g.scale) + ncW;
+    int h = (int)llround(736.0 * g.scale) + ncH;
+    w = std::max((int)llround(960.0 * g.scale) + ncW, std::min(w, workW - 12));
+    h = std::max((int)llround(670.0 * g.scale) + ncH, std::min(h, workH - 6));
+    int wx = work.left + (workW - w) / 2;
+    int wy = work.top + (workH - h) / 2;
+    if (wx < work.left) wx = work.left;
+    if (wy < work.top) wy = work.top;
+    HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"Frames 1.5 - Video to Numbered Frame Sheet", WS_OVERLAPPEDWINDOW, wx,
+                                wy, w, h, nullptr, nullptr, hinst, nullptr);
     if (!hwnd) return 1;
     g.hwnd = hwnd;
     ShowWindow(hwnd, show);
     UpdateWindow(hwnd);
+    DragAcceptFiles(hwnd, TRUE);
     if (!g.pendingOpen.empty()) {
         std::wstring path = g.pendingOpen;
         g.pendingOpen.clear();

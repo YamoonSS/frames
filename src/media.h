@@ -31,6 +31,8 @@ struct SheetOptions {
     bool showNumbers = true;
     bool showTime = true;
     bool light = false;
+    bool fill = false;
+    bool showHeader = true;
     ImageFormat format = ImageFormat::Png;
 };
 
@@ -45,7 +47,8 @@ struct DecodeResult {
 using ProgressFn = std::function<bool(int done, int total)>;
 
 bool ProbeVideo(const std::wstring& path, VideoInfo& info);
-DecodeResult DecodeVideoFrames(const std::wstring& path, int count, ProgressFn progress);
+DecodeResult DecodeVideoFrames(const std::wstring& path, int count, ProgressFn progress, double rangeStart = 0.0,
+                              double rangeEnd = 0.0);
 Gdiplus::Bitmap* RenderSheet(const std::vector<Frame>& frames, const VideoInfo& info, const std::wstring& baseName,
                              const SheetOptions& opt, int& outCols, int& outRows);
 Gdiplus::Bitmap* ScaleBitmap(Gdiplus::Bitmap* src, int width, int height);
@@ -55,6 +58,7 @@ bool BuildZip(const std::vector<std::pair<std::wstring, std::vector<uint8_t>>>& 
 void FreeFrames(std::vector<Frame>& frames);
 int AutoColumns(int n);
 std::wstring FormatTime(double seconds);
+std::wstring FormatClock(double seconds, double duration);
 std::wstring FormatBytes(uint64_t bytes);
 std::wstring BaseName(const std::wstring& path);
 std::wstring FileNameOf(const std::wstring& path);

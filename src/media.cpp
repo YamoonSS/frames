@@ -63,6 +63,18 @@ std::wstring FormatTime(double seconds) {
     return FormatString(L"%02lld:%02lld", m, s);
 }
 
+std::wstring FormatClock(double seconds, double duration) {
+    if (!(seconds > 0.0)) seconds = 0.0;
+    if (duration >= 120.0) return FormatTime(seconds);
+    long long total = (long long)std::floor(seconds);
+    const long long m = total / 60;
+    if (duration >= 30.0) return FormatString(L"%lld:%02lld", m, total % 60);
+    double s = seconds - (double)(m * 60);
+    if (s > 59.9) s = 59.9;
+    if (s < 0.0) s = 0.0;
+    return FormatString(L"%lld:%04.1f", m, s);
+}
+
 std::wstring FormatBytes(uint64_t bytes) {
     if (bytes < 1024) return FormatString(L"%llu bytes", (unsigned long long)bytes);
     if (bytes < 1024ull * 1024) return FormatString(L"%.1f KB", bytes / 1024.0);
@@ -185,7 +197,8 @@ static Bitmap* SampleToBitmap(IMFSample* sample, int w, int h) {
     return bmp;
 }
 
-DecodeResult DecodeVideoFrames(const std::wstring& path, int count, ProgressFn progress) {
+DecodeResult DecodeVideoFrames(const std::wstring& path, int count, ProgressFn progress, double rangeStart,
+                              double rangeEnd) {
     DecodeResult res;
     if (count < 2) count = 2;
     if (count > 40) count = 40;
@@ -235,7 +248,19 @@ DecodeResult DecodeVideoFrames(const std::wstring& path, int count, ProgressFn p
     res.info.width = outW;
     res.info.height = outH;
 
-    const LONGLONG dur100 = (LONGLONG)llround(res.info.duration * 1e7);
+    double from = 0.0;
+    double to = res.info.duration;
+    if (rangeEnd > rangeStart) {
+        from = std::max(0.0, std::min(rangeStart, res.info.duration));
+        to = std::max(from, std::min(rangeEnd, res.info.duration));
+        if (to - from < 0.02) {
+            from = 0.0;
+            to = res.info.duration;
+        }
+    }
+    const LONGLONG from100 = (LONGLONG)llround(from * 1e7);
+    const LONGLONG to100 = (LONGLONG)llround(to * 1e7);
+    const LONGLONG span100 = to100 - from100;
     std::vector<Frame> frames;
     frames.reserve((size_t)count);
 
@@ -246,8 +271,9 @@ DecodeResult DecodeVideoFrames(const std::wstring& path, int count, ProgressFn p
             return res;
         }
 
-        const LONGLONG target = (LONGLONG)((double)dur100 * ((double)i + 0.5) / (double)count);
+        const LONGLONG target = from100 + (LONGLONG)((double)span100 * ((double)i + 0.5) / (double)count);
         LONGLONG seekTo = target - 5000000LL;
+        if (seekTo < from100) seekTo = from100;
         if (seekTo < 0) seekTo = 0;
 
         PROPVARIANT pos;
@@ -381,8 +407,12 @@ Bitmap* RenderSheet(const std::vector<Frame>& frames, const VideoInfo& info, con
     const bool light = opt.light;
     const bool showNum = opt.showNumbers;
     const bool showTime = opt.showTime;
+    const bool showHeader = opt.showHeader;
     const int cellW = opt.cellWidth;
-    const int cellH = (int)llround(cellW * 9.0 / 16.0);
+    double aspect = 9.0 / 16.0;
+    if (info.width > 0 && info.height > 0) aspect = (double)info.height / (double)info.width;
+    aspect = std::max(0.5, std::min(2.0, aspect));
+    const int cellH = (int)llround(cellW * aspect);
     const int cols = opt.columns > 0 ? opt.columns : AutoColumns(n);
     const int rows = (n + cols - 1) / cols;
     outCols = cols;
@@ -391,9 +421,10 @@ Bitmap* RenderSheet(const std::vector<Frame>& frames, const VideoInfo& info, con
     const int pad = 22;
     const int gap = 14;
     const int labelH = (showNum || showTime) ? 38 : 0;
-    const int titleH = 64;
+    const int titleH = showHeader ? 64 : 0;
+    const int gridTop = showHeader ? titleH + 4 : pad;
     const int W = pad * 2 + cols * cellW + (cols - 1) * gap;
-    const int H = titleH + pad + rows * (cellH + labelH) + (rows - 1) * gap + pad;
+    const int H = gridTop + rows * (cellH + labelH) + (rows - 1) * gap + pad;
 
     Bitmap* sheet = new Bitmap(W, H, PixelFormat32bppPARGB);
     Graphics g(sheet);
@@ -413,7 +444,7 @@ Bitmap* RenderSheet(const std::vector<Frame>& frames, const VideoInfo& info, con
     SolidBrush bgBrush(bg);
     g.FillRectangle(&bgBrush, 0, 0, W, H);
 
-    {
+    if (showHeader) {
         Font titleFont(L"Segoe UI", 17.0f, FontStyleBold, UnitPixel);
         DrawLabel(g, FormatString(L"Frame Sheet - %d frames", n), titleFont, textCol, RectF((REAL)pad, 6.0f, (REAL)(W - pad * 2), 38.0f),
                   StringAlignmentFar, false, true);
@@ -428,7 +459,6 @@ Bitmap* RenderSheet(const std::vector<Frame>& frames, const VideoInfo& info, con
         g.FillRectangle(&divBrush, pad, titleH - 8, W - pad * 2, 1);
     }
 
-    const int gridTop = titleH + 4;
     Font badgeFont(L"Segoe UI", 12.0f, FontStyleBold, UnitPixel);
     Font timeFont(L"Consolas", 13.0f, FontStyleBold, UnitPixel);
     SolidBrush whiteBrush(Rgb(0xffffff));
@@ -459,10 +489,24 @@ Bitmap* RenderSheet(const std::vector<Frame>& frames, const VideoInfo& info, con
         Bitmap* src = fr.bitmap;
         const REAL sw = (REAL)src->GetWidth();
         const REAL sh = (REAL)src->GetHeight();
-        const REAL sc = std::min((REAL)cellW / sw, (REAL)cellH / sh);
-        const REAL dw = sw * sc;
-        const REAL dh = sh * sc;
-        g.DrawImage(src, RectF(x + ((REAL)cellW - dw) / 2.0f, y + ((REAL)cellH - dh) / 2.0f, dw, dh));
+        if (opt.fill) {
+            REAL sx = 0.0f, sy = 0.0f, cw = sw, ch = sh;
+            const REAL srcAspect = sw / sh;
+            const REAL cellAspect = (REAL)cellW / (REAL)cellH;
+            if (srcAspect > cellAspect) {
+                cw = sh * cellAspect;
+                sx = (sw - cw) / 2.0f;
+            } else {
+                ch = sw / cellAspect;
+                sy = (sh - ch) / 2.0f;
+            }
+            g.DrawImage(src, RectF(x, y, (REAL)cellW, (REAL)cellH), sx, sy, cw, ch, UnitPixel);
+        } else {
+            const REAL sc = std::min((REAL)cellW / sw, (REAL)cellH / sh);
+            const REAL dw = sw * sc;
+            const REAL dh = sh * sc;
+            g.DrawImage(src, RectF(x + ((REAL)cellW - dw) / 2.0f, y + ((REAL)cellH - dh) / 2.0f, dw, dh));
+        }
         g.Restore(saved);
 
         if (labelH > 0) {
